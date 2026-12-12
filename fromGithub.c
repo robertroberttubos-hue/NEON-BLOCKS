@@ -1,527 +1,791 @@
-
 #include "raylib.h"
+
 #include <stdio.h>
 #include <stdlib.h>
-#include <stdbool.h>
+#include <time.h>
 #include <math.h>
-#include <string.h>
 
-#define BOARD_WIDTH 10
-#define BOARD_HEIGHT 20
-#define BLOCK_SIZE 30
+#if defined(PLATFORM_WEB)
+    #include <emscripten/emscripten.h>
+#endif
 
-#define SCREEN_WIDTH 700
-#define SCREEN_HEIGHT 720
+//----------------------------------------------------------------------------------
+// Some Defines
+//----------------------------------------------------------------------------------
+#define SQUARE_SIZE             20
 
-#define PI 3.14159265f
+#define GRID_HORIZONTAL_SIZE    12
+#define GRID_VERTICAL_SIZE      20
 
-int board[BOARD_HEIGHT][BOARD_WIDTH];
+#define LATERAL_SPEED           10
+#define TURNING_SPEED           12
+#define FAST_FALL_AWAIT_COUNTER 30
 
-int shapes[7][4][4] = {
-    {{0,0,0,0},{1,1,1,1},{0,0,0,0},{0,0,0,0}},
-    {{1,1,0,0},{1,1,0,0},{0,0,0,0},{0,0,0,0}},
-    {{0,1,0,0},{1,1,1,0},{0,0,0,0},{0,0,0,0}},
-    {{1,0,0,0},{1,1,1,0},{0,0,0,0},{0,0,0,0}},
-    {{0,0,1,0},{1,1,1,0},{0,0,0,0},{0,0,0,0}},
-    {{0,1,1,0},{1,1,0,0},{0,0,0,0},{0,0,0,0}},
-    {{1,1,0,0},{0,1,1,0},{0,0,0,0},{0,0,0,0}}
-};
+#define FADING_TIME             33
 
-Color colors[7] = {
-    {0, 240, 255, 255},  // Cyan
-    {255, 230, 0, 255},  // Yellow
-    {190, 0, 255, 255},  // Purple
-    {30, 80, 255, 255},  // Blue
-    {255, 120, 0, 255}, // Orange
-    {0, 255, 120, 255}, // Green
-    {255, 30, 130, 255} // Pink
-};
+//----------------------------------------------------------------------------------
+// Types and Structures Definition
+//----------------------------------------------------------------------------------
+typedef enum GridSquare { EMPTY, MOVING, FULL, BLOCK, FADING } GridSquare;
 
-typedef struct {
-    int shape;
-    int x;
-    int y;
-    int matrix[4][4];
-} Piece;
+//------------------------------------------------------------------------------------
+// Global Variables Declaration
+//------------------------------------------------------------------------------------
+static const int screenWidth = 800;
+static const int screenHeight = 450;
 
-Piece current;
+static bool gameOver = false;
+static bool pause = false;
 
-int score = 0;
-int lines = 0;
+// Matrices
+static GridSquare grid [GRID_HORIZONTAL_SIZE][GRID_VERTICAL_SIZE];
+static GridSquare piece [4][4];
+static GridSquare incomingPiece [4][4];
 
-bool gameOver = false;
+// Theese variables keep track of the active piece position
+static int piecePositionX = 0;
+static int piecePositionY = 0;
 
-float fallTimer = 0;
-float fallSpeed = 0.5f;
-float animationTime = 0;
+// Game parameters
+static Color fadingColor;
+//static int fallingSpeed;           // In frames
 
-// SOUND EFFECTS
-Sound moveSound;
-Sound rotateSound;
-Sound dropSound;
-Sound clearSound;
-Sound gameOverSound;
+static bool beginPlay = true;      // This var is only true at the begining of the game, used for the first matrix creations
+static bool pieceActive = false;
+static bool detection = false;
+static bool lineToDelete = false;
 
-// Generate a sound without external audio files
-Sound CreateTone(float startFreq, float endFreq,
-                 float duration, float volume) {
+// Statistics
+static int level = 1;
+static int lines = 0;
 
-    int sampleRate = 22050;
-    unsigned int sampleCount =
-        (unsigned int)(sampleRate * duration);
+// Counters
+static int gravityMovementCounter = 0;
+static int lateralMovementCounter = 0;
+static int turnMovementCounter = 0;
+static int fastFallMovementCounter = 0;
 
-    short *samples = malloc(sampleCount * sizeof(short));
+static int fadeLineCounter = 0;
 
-    if (samples == NULL) {
-        return (Sound){0};
+// Based on level
+static int gravitySpeed = 30;
+
+//------------------------------------------------------------------------------------
+// Module Functions Declaration (local)
+//------------------------------------------------------------------------------------
+static void InitGame(void);         // Initialize game
+static void UpdateGame(void);       // Update game (one frame)
+static void DrawGame(void);         // Draw game (one frame)
+static void UnloadGame(void);       // Unload game
+static void UpdateDrawFrame(void);  // Update and Draw (one frame)
+
+// Additional module functions
+static bool Createpiece();
+static void GetRandompiece();
+static void ResolveFallingMovement(bool *detection, bool *pieceActive);
+static bool ResolveLateralMovement();
+static bool ResolveTurnMovement();
+static void CheckDetection(bool *detection);
+static void CheckCompletion(bool *lineToDelete);
+static int DeleteCompleteLines();
+
+//------------------------------------------------------------------------------------
+// Program main entry point
+//------------------------------------------------------------------------------------
+int main(void)
+{
+    // Initialization (Note windowTitle is unused on Android)
+    //---------------------------------------------------------
+    InitWindow(screenWidth, screenHeight, "classic game: tetris");
+
+    InitGame();
+
+#if defined(PLATFORM_WEB)
+    emscripten_set_main_loop(UpdateDrawFrame, 60, 1);
+#else
+    SetTargetFPS(60);
+    //--------------------------------------------------------------------------------------
+
+    // Main game loop
+    while (!WindowShouldClose())    // Detect window close button or ESC key
+    {
+        // Update and Draw
+        //----------------------------------------------------------------------------------
+        UpdateDrawFrame();
+        //----------------------------------------------------------------------------------
+    }
+#endif
+    // De-Initialization
+    //--------------------------------------------------------------------------------------
+    UnloadGame();         // Unload loaded data (textures, sounds, models...)
+
+    CloseWindow();        // Close window and OpenGL context
+    //--------------------------------------------------------------------------------------
+
+    return 0;
+}
+
+//--------------------------------------------------------------------------------------
+// Game Module Functions Definition
+//--------------------------------------------------------------------------------------
+
+// Initialize game variables
+void InitGame(void)
+{
+    // Initialize game statistics
+    level = 1;
+    lines = 0;
+
+    fadingColor = GRAY;
+
+    piecePositionX = 0;
+    piecePositionY = 0;
+
+    pause = false;
+
+    beginPlay = true;
+    pieceActive = false;
+    detection = false;
+    lineToDelete = false;
+
+    // Counters
+    gravityMovementCounter = 0;
+    lateralMovementCounter = 0;
+    turnMovementCounter = 0;
+    fastFallMovementCounter = 0;
+
+    fadeLineCounter = 0;
+    gravitySpeed = 30;
+
+    // Initialize grid matrices
+    for (int i = 0; i < GRID_HORIZONTAL_SIZE; i++)
+    {
+        for (int j = 0; j < GRID_VERTICAL_SIZE; j++)
+        {
+            if ((j == GRID_VERTICAL_SIZE - 1) || (i == 0) || (i == GRID_HORIZONTAL_SIZE - 1)) grid[i][j] = BLOCK;
+            else grid[i][j] = EMPTY;
+        }
     }
 
-    float phase = 0;
-
-    for (unsigned int i = 0; i < sampleCount; i++) {
-
-        float t = (float)i / sampleCount;
-
-        float frequency =
-            startFreq + (endFreq - startFreq) * t;
-
-        phase += 2.0f * PI * frequency / sampleRate;
-
-        float envelope = 1.0f - t;
-
-        float value = sinf(phase) * envelope * volume;
-
-        samples[i] = (short)(value * 32767);
+    // Initialize incoming piece matrices
+    for (int i = 0; i < 4; i++)
+    {
+        for (int j = 0; j< 4; j++)
+        {
+            incomingPiece[i][j] = EMPTY;
+        }
     }
-
-    Wave wave = {0};
-
-    wave.frameCount = sampleCount;
-    wave.sampleRate = sampleRate;
-    wave.sampleSize = 16;
-    wave.channels = 1;
-    wave.data = samples;
-
-    Sound sound = LoadSoundFromWave(wave);
-
-    UnloadWave(wave);
-
-    return sound;
 }
 
-void LoadGameSounds() {
+// Update game (one frame)
+void UpdateGame(void)
+{
+    if (!gameOver)
+    {
+        if (IsKeyPressed('P')) pause = !pause;
 
-    moveSound = CreateTone(500, 700, 0.06f, 0.35f);
-    rotateSound = CreateTone(700, 1100, 0.12f, 0.4f);
-    dropSound = CreateTone(300, 100, 0.18f, 0.5f);
-    clearSound = CreateTone(500, 1400, 0.45f, 0.5f);
-    gameOverSound = CreateTone(500, 80, 0.8f, 0.5f);
-}
+        if (!pause)
+        {
+            if (!lineToDelete)
+            {
+                if (!pieceActive)
+                {
+                    // If piece settled,Check if we fullfilled a line and if so, erase the line and pull down the lines above
+                    CheckCompletion(&lineToDelete);
+                    // Get another piece
+                    pieceActive = Createpiece();
 
-void UnloadGameSounds() {
+                    // We leave a little time before starting the fast falling down
+                    fastFallMovementCounter = 0;
+                }
+                else    // Piece falling
+                {
+                    // Counters update
+                    fastFallMovementCounter++;
+                    gravityMovementCounter++;
+                    lateralMovementCounter++;
+                    turnMovementCounter++;
 
-    UnloadSound(moveSound);
-    UnloadSound(rotateSound);
-    UnloadSound(dropSound);
-    UnloadSound(clearSound);
-    UnloadSound(gameOverSound);
-}
+                    // We make sure to move if we've pressed the key this frame
+                    if (IsKeyPressed(KEY_LEFT) || IsKeyPressed(KEY_RIGHT)) lateralMovementCounter = LATERAL_SPEED;
+                    if (IsKeyPressed(KEY_UP)) turnMovementCounter = TURNING_SPEED;
 
-// Check movement
-bool CanMove(int dx, int dy, int matrix[4][4]) {
+                    // Fall down
+                    if (IsKeyDown(KEY_DOWN) && (fastFallMovementCounter >= FAST_FALL_AWAIT_COUNTER))
+                    {
+                        // We make sure the piece is going to fall this frame
+                        gravityMovementCounter += gravitySpeed;
+                    }
 
-    for (int y = 0; y < 4; y++) {
-        for (int x = 0; x < 4; x++) {
+                    if (gravityMovementCounter >= gravitySpeed)
+                    {
+                        // Basic falling movement
+                        CheckDetection(&detection);
 
-            if (matrix[y][x]) {
+                        // Check if the piece has collided with another piece or with the boundings
+                        ResolveFallingMovement(&detection, &pieceActive);
 
-                int nx = current.x + x + dx;
-                int ny = current.y + y + dy;
+                        gravityMovementCounter = 0;
+                    }
 
-                if (nx < 0 || nx >= BOARD_WIDTH ||
-                    ny >= BOARD_HEIGHT)
-                    return false;
+                    // Move laterally at player's will
+                    if (lateralMovementCounter >= LATERAL_SPEED)
+                    {
+                        // Update the lateral movement and if success, reset the lateral counter
+                        if (!ResolveLateralMovement()) lateralMovementCounter = 0;
+                    }
 
-                if (ny >= 0 && board[ny][nx])
-                    return false;
+                    // Turn the piece at player's will
+                    if (turnMovementCounter >= TURNING_SPEED)
+                    {
+                        // Update the turning movement and reset the turning counter
+                        if (ResolveTurnMovement()) turnMovementCounter = 0;
+                    }
+                }
+
+                // Game over logic
+                for (int j = 0; j < 2; j++)
+                {
+                    for (int i = 1; i < GRID_HORIZONTAL_SIZE - 1; i++)
+                    {
+                        if (grid[i][j] == FULL)
+                        {
+                            gameOver = true;
+                        }
+                    }
+                }
             }
+            else
+            {
+                // Animation when deleting lines
+                fadeLineCounter++;
+
+                if (fadeLineCounter%8 < 4) fadingColor = MAROON;
+                else fadingColor = GRAY;
+
+                if (fadeLineCounter >= FADING_TIME)
+                {
+                    int deletedLines = 0;
+                    deletedLines = DeleteCompleteLines();
+                    fadeLineCounter = 0;
+                    lineToDelete = false;
+
+                    lines += deletedLines;
+                }
+            }
+        }
+    }
+    else
+    {
+        if (IsKeyPressed(KEY_ENTER))
+        {
+            InitGame();
+            gameOver = false;
+        }
+    }
+}
+
+// Draw game (one frame)
+void DrawGame(void)
+{
+    BeginDrawing();
+
+        ClearBackground(RAYWHITE);
+
+        if (!gameOver)
+        {
+            // Draw gameplay area
+            Vector2 offset;
+            offset.x = screenWidth/2 - (GRID_HORIZONTAL_SIZE*SQUARE_SIZE/2) - 50;
+            offset.y = screenHeight/2 - ((GRID_VERTICAL_SIZE - 1)*SQUARE_SIZE/2) + SQUARE_SIZE*2;
+
+            offset.y -= 50;     // NOTE: Harcoded position!
+
+            int controller = offset.x;
+
+            for (int j = 0; j < GRID_VERTICAL_SIZE; j++)
+            {
+                for (int i = 0; i < GRID_HORIZONTAL_SIZE; i++)
+                {
+                    // Draw each square of the grid
+                    if (grid[i][j] == EMPTY)
+                    {
+                        DrawLine(offset.x, offset.y, offset.x + SQUARE_SIZE, offset.y, LIGHTGRAY );
+                        DrawLine(offset.x, offset.y, offset.x, offset.y + SQUARE_SIZE, LIGHTGRAY );
+                        DrawLine(offset.x + SQUARE_SIZE, offset.y, offset.x + SQUARE_SIZE, offset.y + SQUARE_SIZE, LIGHTGRAY );
+                        DrawLine(offset.x, offset.y + SQUARE_SIZE, offset.x + SQUARE_SIZE, offset.y + SQUARE_SIZE, LIGHTGRAY );
+                        offset.x += SQUARE_SIZE;
+                    }
+                    else if (grid[i][j] == FULL)
+                    {
+                        DrawRectangle(offset.x, offset.y, SQUARE_SIZE, SQUARE_SIZE, GRAY);
+                        offset.x += SQUARE_SIZE;
+                    }
+                    else if (grid[i][j] == MOVING)
+                    {
+                        DrawRectangle(offset.x, offset.y, SQUARE_SIZE, SQUARE_SIZE, DARKGRAY);
+                        offset.x += SQUARE_SIZE;
+                    }
+                    else if (grid[i][j] == BLOCK)
+                    {
+                        DrawRectangle(offset.x, offset.y, SQUARE_SIZE, SQUARE_SIZE, LIGHTGRAY);
+                        offset.x += SQUARE_SIZE;
+                    }
+                    else if (grid[i][j] == FADING)
+                    {
+                        DrawRectangle(offset.x, offset.y, SQUARE_SIZE, SQUARE_SIZE, fadingColor);
+                        offset.x += SQUARE_SIZE;
+                    }
+                }
+
+                offset.x = controller;
+                offset.y += SQUARE_SIZE;
+            }
+
+            // Draw incoming piece (hardcoded)
+            offset.x = 500;
+            offset.y = 45;
+
+            int controler = offset.x;
+
+            for (int j = 0; j < 4; j++)
+            {
+                for (int i = 0; i < 4; i++)
+                {
+                    if (incomingPiece[i][j] == EMPTY)
+                    {
+                        DrawLine(offset.x, offset.y, offset.x + SQUARE_SIZE, offset.y, LIGHTGRAY );
+                        DrawLine(offset.x, offset.y, offset.x, offset.y + SQUARE_SIZE, LIGHTGRAY );
+                        DrawLine(offset.x + SQUARE_SIZE, offset.y, offset.x + SQUARE_SIZE, offset.y + SQUARE_SIZE, LIGHTGRAY );
+                        DrawLine(offset.x, offset.y + SQUARE_SIZE, offset.x + SQUARE_SIZE, offset.y + SQUARE_SIZE, LIGHTGRAY );
+                        offset.x += SQUARE_SIZE;
+                    }
+                    else if (incomingPiece[i][j] == MOVING)
+                    {
+                        DrawRectangle(offset.x, offset.y, SQUARE_SIZE, SQUARE_SIZE, GRAY);
+                        offset.x += SQUARE_SIZE;
+                    }
+                }
+
+                offset.x = controler;
+                offset.y += SQUARE_SIZE;
+            }
+
+            DrawText("INCOMING:", offset.x, offset.y - 100, 10, GRAY);
+            DrawText(TextFormat("LINES:      %04i", lines), offset.x, offset.y + 20, 10, GRAY);
+
+            if (pause) DrawText("GAME PAUSED", screenWidth/2 - MeasureText("GAME PAUSED", 40)/2, screenHeight/2 - 40, 40, GRAY);
+        }
+        else DrawText("PRESS [ENTER] TO PLAY AGAIN", GetScreenWidth()/2 - MeasureText("PRESS [ENTER] TO PLAY AGAIN", 20)/2, GetScreenHeight()/2 - 50, 20, GRAY);
+
+    EndDrawing();
+}
+
+// Unload game variables
+void UnloadGame(void)
+{
+    // TODO: Unload all dynamic loaded data (textures, sounds, models...)
+}
+
+// Update and Draw (one frame)
+void UpdateDrawFrame(void)
+{
+    UpdateGame();
+    DrawGame();
+}
+
+//--------------------------------------------------------------------------------------
+// Additional module functions
+//--------------------------------------------------------------------------------------
+static bool Createpiece()
+{
+    piecePositionX = (int)((GRID_HORIZONTAL_SIZE - 4)/2);
+    piecePositionY = 0;
+
+    // If the game is starting and you are going to create the first piece, we create an extra one
+    if (beginPlay)
+    {
+        GetRandompiece();
+        beginPlay = false;
+    }
+
+    // We assign the incoming piece to the actual piece
+    for (int i = 0; i < 4; i++)
+    {
+        for (int j = 0; j< 4; j++)
+        {
+            piece[i][j] = incomingPiece[i][j];
+        }
+    }
+
+    // We assign a random piece to the incoming one
+    GetRandompiece();
+
+    // Assign the piece to the grid
+    for (int i = piecePositionX; i < piecePositionX + 4; i++)
+    {
+        for (int j = 0; j < 4; j++)
+        {
+            if (piece[i - (int)piecePositionX][j] == MOVING) grid[i][j] = MOVING;
         }
     }
 
     return true;
 }
 
-// Create new block
-void NewPiece() {
+static void GetRandompiece()
+{
+    int random = GetRandomValue(0, 6);
 
-    current.shape = GetRandomValue(0, 6);
-    current.x = 3;
-    current.y = 0;
+    for (int i = 0; i < 4; i++)
+    {
+        for (int j = 0; j < 4; j++)
+        {
+            incomingPiece[i][j] = EMPTY;
+        }
+    }
 
-    memcpy(current.matrix, shapes[current.shape],
-           sizeof(current.matrix));
-
-    if (!CanMove(0, 0, current.matrix)) {
-
-        gameOver = true;
-        PlaySound(gameOverSound);
+    switch (random)
+    {
+        case 0: { incomingPiece[1][1] = MOVING; incomingPiece[2][1] = MOVING; incomingPiece[1][2] = MOVING; incomingPiece[2][2] = MOVING; } break;    //Cube
+        case 1: { incomingPiece[1][0] = MOVING; incomingPiece[1][1] = MOVING; incomingPiece[1][2] = MOVING; incomingPiece[2][2] = MOVING; } break;    //L
+        case 2: { incomingPiece[1][2] = MOVING; incomingPiece[2][0] = MOVING; incomingPiece[2][1] = MOVING; incomingPiece[2][2] = MOVING; } break;    //L inversa
+        case 3: { incomingPiece[0][1] = MOVING; incomingPiece[1][1] = MOVING; incomingPiece[2][1] = MOVING; incomingPiece[3][1] = MOVING; } break;    //Recta
+        case 4: { incomingPiece[1][0] = MOVING; incomingPiece[1][1] = MOVING; incomingPiece[1][2] = MOVING; incomingPiece[2][1] = MOVING; } break;    //Creu tallada
+        case 5: { incomingPiece[1][1] = MOVING; incomingPiece[2][1] = MOVING; incomingPiece[2][2] = MOVING; incomingPiece[3][2] = MOVING; } break;    //S
+        case 6: { incomingPiece[1][2] = MOVING; incomingPiece[2][2] = MOVING; incomingPiece[2][1] = MOVING; incomingPiece[3][1] = MOVING; } break;    //S inversa
     }
 }
 
-// Place block on board
-void LockPiece() {
-
-    for (int y = 0; y < 4; y++) {
-        for (int x = 0; x < 4; x++) {
-
-            if (current.matrix[y][x]) {
-
-                int bx = current.x + x;
-                int by = current.y + y;
-
-                if (by >= 0 && by < BOARD_HEIGHT)
-                    board[by][bx] = current.shape + 1;
-            }
-        }
-    }
-}
-
-// Clear completed lines
-int ClearLines() {
-
-    int cleared = 0;
-
-    for (int y = BOARD_HEIGHT - 1; y >= 0; y--) {
-
-        bool full = true;
-
-        for (int x = 0; x < BOARD_WIDTH; x++) {
-
-            if (!board[y][x]) {
-                full = false;
-                break;
-            }
-        }
-
-        if (full) {
-
-            cleared++;
-
-            for (int row = y; row > 0; row--) {
-                for (int col = 0; col < BOARD_WIDTH; col++) {
-                    board[row][col] = board[row - 1][col];
+static void ResolveFallingMovement(bool *detection, bool *pieceActive)
+{
+    // If we finished moving this piece, we stop it
+    if (*detection)
+    {
+        for (int j = GRID_VERTICAL_SIZE - 2; j >= 0; j--)
+        {
+            for (int i = 1; i < GRID_HORIZONTAL_SIZE - 1; i++)
+            {
+                if (grid[i][j] == MOVING)
+                {
+                    grid[i][j] = FULL;
+                    *detection = false;
+                    *pieceActive = false;
                 }
             }
-
-            for (int col = 0; col < BOARD_WIDTH; col++)
-                board[0][col] = 0;
-
-            y++;
         }
     }
-
-    lines += cleared;
-
-    switch (cleared) {
-        case 1: score += 100; break;
-        case 2: score += 300; break;
-        case 3: score += 500; break;
-        case 4: score += 800; break;
-    }
-
-    fallSpeed = 0.5f - (lines / 10) * 0.04f;
-
-    if (fallSpeed < 0.08f)
-        fallSpeed = 0.08f;
-
-    return cleared;
-}
-
-// Rotate block
-void RotatePiece() {
-
-    int rotated[4][4] = {0};
-
-    for (int y = 0; y < 4; y++) {
-        for (int x = 0; x < 4; x++) {
-
-            rotated[x][3 - y] = current.matrix[y][x];
-        }
-    }
-
-    if (CanMove(0, 0, rotated)) {
-
-        memcpy(current.matrix, rotated, sizeof(rotated));
-
-        PlaySound(rotateSound);
-    }
-}
-
-// Neon block drawing
-void DrawNeonBlock(int x, int y, Color color) {
-
-    DrawRectangle(x - 2, y - 2,
-                  BLOCK_SIZE + 3, BLOCK_SIZE + 3,
-                  Fade(color, 0.15f));
-
-    DrawRectangle(x, y,
-                  BLOCK_SIZE - 2, BLOCK_SIZE - 2,
-                  Fade(color, 0.35f));
-
-    DrawRectangle(x + 4, y + 4,
-                  BLOCK_SIZE - 10, BLOCK_SIZE - 10,
-                  color);
-
-    DrawRectangleLines(x + 2, y + 2,
-                       BLOCK_SIZE - 6, BLOCK_SIZE - 6,
-                       WHITE);
-}
-
-// Draw board
-void DrawBoard() {
-
-    int startX = 65;
-    int startY = 75;
-
-    DrawRectangle(startX, startY,
-                  BOARD_WIDTH * BLOCK_SIZE,
-                  BOARD_HEIGHT * BLOCK_SIZE,
-                  (Color){10, 12, 30, 255});
-
-    // Grid
-    for (int y = 0; y < BOARD_HEIGHT; y++) {
-        for (int x = 0; x < BOARD_WIDTH; x++) {
-
-            int px = startX + x * BLOCK_SIZE;
-            int py = startY + y * BLOCK_SIZE;
-
-            DrawRectangleLines(px, py,
-                               BLOCK_SIZE, BLOCK_SIZE,
-                               (Color){35, 45, 75, 255});
-
-            if (board[y][x]) {
-
-                DrawNeonBlock(px + 1, py + 1,
-                              colors[board[y][x] - 1]);
-            }
-        }
-    }
-
-    // Current piece
-    for (int y = 0; y < 4; y++) {
-        for (int x = 0; x < 4; x++) {
-
-            if (current.matrix[y][x]) {
-
-                int px = startX +
-                         (current.x + x) * BLOCK_SIZE;
-
-                int py = startY +
-                         (current.y + y) * BLOCK_SIZE;
-
-                DrawNeonBlock(px + 1, py + 1,
-                              colors[current.shape]);
-            }
-        }
-    }
-
-    // Neon border
-    DrawRectangleLines(startX - 3, startY - 3,
-                       BOARD_WIDTH * BLOCK_SIZE + 6,
-                       BOARD_HEIGHT * BLOCK_SIZE + 6,
-                       (Color){0, 240, 255, 255});
-}
-
-// Background effects
-void DrawBackground() {
-
-    ClearBackground((Color){5, 5, 20, 255});
-
-    // Neon grid
-    for (int x = 0; x < SCREEN_WIDTH; x += 35) {
-        DrawLine(x, 0, x, SCREEN_HEIGHT,
-                 Fade((Color){30, 50, 100, 255}, 0.18f));
-    }
-
-    for (int y = 0; y < SCREEN_HEIGHT; y += 35) {
-        DrawLine(0, y, SCREEN_WIDTH, y,
-                 Fade((Color){30, 50, 100, 255}, 0.18f));
-    }
-
-    // Animated neon circles
-    float pulse = 0.5f + 0.5f * sinf(animationTime * 3);
-
-    DrawCircleLines(550, 100, 35 + pulse * 8,
-                    Fade(PURPLE, 0.5f));
-
-    DrawCircleLines(550, 100, 50 + pulse * 8,
-                    Fade(SKYBLUE, 0.3f));
-}
-
-// Draw information panel
-void DrawUI() {
-
-    DrawText("NEON", 405, 90, 42, SKYBLUE);
-    DrawText("TETRIS", 405, 135, 42, PURPLE);
-
-    DrawLine(405, 195, 650, 195, SKYBLUE);
-
-    DrawText("SCORE", 410, 225, 20, LIGHTGRAY);
-    DrawText(TextFormat("%06d", score),
-             410, 255, 35, YELLOW);
-
-    DrawText("LINES", 410, 320, 20, LIGHTGRAY);
-    DrawText(TextFormat("%d", lines),
-             410, 350, 35, GREEN);
-
-    DrawLine(405, 410, 650, 410, PURPLE);
-
-    DrawText("CONTROLS", 410, 435, 20, SKYBLUE);
-
-    DrawText("LEFT / RIGHT", 410, 475, 17, WHITE);
-    DrawText("MOVE BLOCK", 410, 495, 13, GRAY);
-
-    DrawText("UP ARROW", 410, 525, 17, WHITE);
-    DrawText("ROTATE", 410, 545, 13, GRAY);
-
-    DrawText("DOWN ARROW", 410, 575, 17, WHITE);
-    DrawText("SOFT DROP", 410, 595, 13, GRAY);
-
-    DrawText("ESC - EXIT", 410, 640, 15, PINK);
-}
-
-void ResetGame() {
-
-    memset(board, 0, sizeof(board));
-
-    score = 0;
-    lines = 0;
-
-    fallSpeed = 0.5f;
-    fallTimer = 0;
-
-    gameOver = false;
-
-    NewPiece();
-}
-
-int main() {
-
-    InitWindow(SCREEN_WIDTH, SCREEN_HEIGHT,
-               "NEON TETRIS - C GAME");
-
-    InitAudioDevice();
-
-    SetTargetFPS(60);
-
-    SetMasterVolume(0.7f);
-
-    LoadGameSounds();
-
-    ResetGame();
-
-    while (!WindowShouldClose()) {
-
-        float dt = GetFrameTime();
-
-        animationTime += dt;
-
-        if (!gameOver) {
-
-            // Move left
-            if (IsKeyPressed(KEY_LEFT)) {
-
-                if (CanMove(-1, 0, current.matrix)) {
-                    current.x--;
-                    PlaySound(moveSound);
-                }
-            }
-
-            // Move right
-            if (IsKeyPressed(KEY_RIGHT)) {
-
-                if (CanMove(1, 0, current.matrix)) {
-                    current.x++;
-                    PlaySound(moveSound);
-                }
-            }
-
-            // Rotate
-            if (IsKeyPressed(KEY_UP))
-                RotatePiece();
-
-            // Soft drop
-            if (IsKeyPressed(KEY_DOWN) &&
-                CanMove(0, 1, current.matrix)) {
-
-                current.y++;
-                score++;
-            }
-
-            // Automatic falling
-            fallTimer += dt;
-
-            if (fallTimer >= fallSpeed) {
-
-                fallTimer = 0;
-
-                if (CanMove(0, 1, current.matrix)) {
-
-                    current.y++;
-
-                } else {
-
-                    LockPiece();
-
-                    int cleared = ClearLines();
-
-                    if (cleared > 0)
-                        PlaySound(clearSound);
-                    else
-                        PlaySound(dropSound);
-
-                    NewPiece();
+    else    // We move down the piece
+    {
+        for (int j = GRID_VERTICAL_SIZE - 2; j >= 0; j--)
+        {
+            for (int i = 1; i < GRID_HORIZONTAL_SIZE - 1; i++)
+            {
+                if (grid[i][j] == MOVING)
+                {
+                    grid[i][j+1] = MOVING;
+                    grid[i][j] = EMPTY;
                 }
             }
         }
 
-        // DRAW
-        BeginDrawing();
+        piecePositionY++;
+    }
+}
 
-        DrawBackground();
+static bool ResolveLateralMovement()
+{
+    bool collision = false;
 
-        DrawBoard();
-
-        DrawUI();
-
-        if (gameOver) {
-
-            DrawRectangle(65, 280, 300, 100,
-                          Fade(BLACK, 0.9f));
-
-            DrawRectangleLines(65, 280, 300, 100, PINK);
-
-            DrawText("GAME OVER", 95, 295,
-                     32, PINK);
-
-            DrawText("PRESS ENTER TO RESTART",
-                     95, 340, 16, SKYBLUE);
-
-            if (IsKeyPressed(KEY_R))
-                ResetGame();
+    // Piece movement
+    if (IsKeyDown(KEY_LEFT))        // Move left
+    {
+        // Check if is possible to move to left
+        for (int j = GRID_VERTICAL_SIZE - 2; j >= 0; j--)
+        {
+            for (int i = 1; i < GRID_HORIZONTAL_SIZE - 1; i++)
+            {
+                if (grid[i][j] == MOVING)
+                {
+                    // Check if we are touching the left wall or we have a full square at the left
+                    if ((i-1 == 0) || (grid[i-1][j] == FULL)) collision = true;
+                }
+            }
         }
 
-        DrawText("NEON ARCADE EDITION",
-                 65, 690, 14, PURPLE);
+        // If able, move left
+        if (!collision)
+        {
+            for (int j = GRID_VERTICAL_SIZE - 2; j >= 0; j--)
+            {
+                for (int i = 1; i < GRID_HORIZONTAL_SIZE - 1; i++)             // We check the matrix from left to right
+                {
+                    // Move everything to the left
+                    if (grid[i][j] == MOVING)
+                    {
+                        grid[i-1][j] = MOVING;
+                        grid[i][j] = EMPTY;
+                    }
+                }
+            }
 
-        EndDrawing();
+            piecePositionX--;
+        }
+    }
+    else if (IsKeyDown(KEY_RIGHT))  // Move right
+    {
+        // Check if is possible to move to right
+        for (int j = GRID_VERTICAL_SIZE - 2; j >= 0; j--)
+        {
+            for (int i = 1; i < GRID_HORIZONTAL_SIZE - 1; i++)
+            {
+                if (grid[i][j] == MOVING)
+                {
+                    // Check if we are touching the right wall or we have a full square at the right
+                    if ((i+1 == GRID_HORIZONTAL_SIZE - 1) || (grid[i+1][j] == FULL))
+                    {
+                        collision = true;
+
+                    }
+                }
+            }
+        }
+
+        // If able move right
+        if (!collision)
+        {
+            for (int j = GRID_VERTICAL_SIZE - 2; j >= 0; j--)
+            {
+                for (int i = GRID_HORIZONTAL_SIZE - 1; i >= 1; i--)             // We check the matrix from right to left
+                {
+                    // Move everything to the right
+                    if (grid[i][j] == MOVING)
+                    {
+                        grid[i+1][j] = MOVING;
+                        grid[i][j] = EMPTY;
+                    }
+                }
+            }
+
+            piecePositionX++;
+        }
     }
 
-    UnloadGameSounds();
+    return collision;
+}
 
-    CloseAudioDevice();
+static bool ResolveTurnMovement()
+{
+    // Input for turning the piece
+    if (IsKeyDown(KEY_UP))
+    {
+        GridSquare aux;
+        bool checker = false;
 
-    CloseWindow();
+        // Check all turning possibilities
+        if ((grid[piecePositionX + 3][piecePositionY] == MOVING) &&
+            (grid[piecePositionX][piecePositionY] != EMPTY) &&
+            (grid[piecePositionX][piecePositionY] != MOVING)) checker = true;
 
-    return 0;
+        if ((grid[piecePositionX + 3][piecePositionY + 3] == MOVING) &&
+            (grid[piecePositionX + 3][piecePositionY] != EMPTY) &&
+            (grid[piecePositionX + 3][piecePositionY] != MOVING)) checker = true;
+
+        if ((grid[piecePositionX][piecePositionY + 3] == MOVING) &&
+            (grid[piecePositionX + 3][piecePositionY + 3] != EMPTY) &&
+            (grid[piecePositionX + 3][piecePositionY + 3] != MOVING)) checker = true;
+
+        if ((grid[piecePositionX][piecePositionY] == MOVING) &&
+            (grid[piecePositionX][piecePositionY + 3] != EMPTY) &&
+            (grid[piecePositionX][piecePositionY + 3] != MOVING)) checker = true;
+
+        if ((grid[piecePositionX + 1][piecePositionY] == MOVING) &&
+            (grid[piecePositionX][piecePositionY + 2] != EMPTY) &&
+            (grid[piecePositionX][piecePositionY + 2] != MOVING)) checker = true;
+
+        if ((grid[piecePositionX + 3][piecePositionY + 1] == MOVING) &&
+            (grid[piecePositionX + 1][piecePositionY] != EMPTY) &&
+            (grid[piecePositionX + 1][piecePositionY] != MOVING)) checker = true;
+
+        if ((grid[piecePositionX + 2][piecePositionY + 3] == MOVING) &&
+            (grid[piecePositionX + 3][piecePositionY + 1] != EMPTY) &&
+            (grid[piecePositionX + 3][piecePositionY + 1] != MOVING)) checker = true;
+
+        if ((grid[piecePositionX][piecePositionY + 2] == MOVING) &&
+            (grid[piecePositionX + 2][piecePositionY + 3] != EMPTY) &&
+            (grid[piecePositionX + 2][piecePositionY + 3] != MOVING)) checker = true;
+
+        if ((grid[piecePositionX + 2][piecePositionY] == MOVING) &&
+            (grid[piecePositionX][piecePositionY + 1] != EMPTY) &&
+            (grid[piecePositionX][piecePositionY + 1] != MOVING)) checker = true;
+
+        if ((grid[piecePositionX + 3][piecePositionY + 2] == MOVING) &&
+            (grid[piecePositionX + 2][piecePositionY] != EMPTY) &&
+            (grid[piecePositionX + 2][piecePositionY] != MOVING)) checker = true;
+
+        if ((grid[piecePositionX + 1][piecePositionY + 3] == MOVING) &&
+            (grid[piecePositionX + 3][piecePositionY + 2] != EMPTY) &&
+            (grid[piecePositionX + 3][piecePositionY + 2] != MOVING)) checker = true;
+
+        if ((grid[piecePositionX][piecePositionY + 1] == MOVING) &&
+            (grid[piecePositionX + 1][piecePositionY + 3] != EMPTY) &&
+            (grid[piecePositionX + 1][piecePositionY + 3] != MOVING)) checker = true;
+
+        if ((grid[piecePositionX + 1][piecePositionY + 1] == MOVING) &&
+            (grid[piecePositionX + 1][piecePositionY + 2] != EMPTY) &&
+            (grid[piecePositionX + 1][piecePositionY + 2] != MOVING)) checker = true;
+
+        if ((grid[piecePositionX + 2][piecePositionY + 1] == MOVING) &&
+            (grid[piecePositionX + 1][piecePositionY + 1] != EMPTY) &&
+            (grid[piecePositionX + 1][piecePositionY + 1] != MOVING)) checker = true;
+
+        if ((grid[piecePositionX + 2][piecePositionY + 2] == MOVING) &&
+            (grid[piecePositionX + 2][piecePositionY + 1] != EMPTY) &&
+            (grid[piecePositionX + 2][piecePositionY + 1] != MOVING)) checker = true;
+
+        if ((grid[piecePositionX + 1][piecePositionY + 2] == MOVING) &&
+            (grid[piecePositionX + 2][piecePositionY + 2] != EMPTY) &&
+            (grid[piecePositionX + 2][piecePositionY + 2] != MOVING)) checker = true;
+
+        if (!checker)
+        {
+            aux = piece[0][0];
+            piece[0][0] = piece[3][0];
+            piece[3][0] = piece[3][3];
+            piece[3][3] = piece[0][3];
+            piece[0][3] = aux;
+
+            aux = piece[1][0];
+            piece[1][0] = piece[3][1];
+            piece[3][1] = piece[2][3];
+            piece[2][3] = piece[0][2];
+            piece[0][2] = aux;
+
+            aux = piece[2][0];
+            piece[2][0] = piece[3][2];
+            piece[3][2] = piece[1][3];
+            piece[1][3] = piece[0][1];
+            piece[0][1] = aux;
+
+            aux = piece[1][1];
+            piece[1][1] = piece[2][1];
+            piece[2][1] = piece[2][2];
+            piece[2][2] = piece[1][2];
+            piece[1][2] = aux;
+        }
+
+        for (int j = GRID_VERTICAL_SIZE - 2; j >= 0; j--)
+        {
+            for (int i = 1; i < GRID_HORIZONTAL_SIZE - 1; i++)
+            {
+                if (grid[i][j] == MOVING)
+                {
+                    grid[i][j] = EMPTY;
+                }
+            }
+        }
+
+        for (int i = piecePositionX; i < piecePositionX + 4; i++)
+        {
+            for (int j = piecePositionY; j < piecePositionY + 4; j++)
+            {
+                if (piece[i - piecePositionX][j - piecePositionY] == MOVING)
+                {
+                    grid[i][j] = MOVING;
+                }
+            }
+        }
+
+        return true;
+    }
+
+    return false;
+}
+
+static void CheckDetection(bool *detection)
+{
+    for (int j = GRID_VERTICAL_SIZE - 2; j >= 0; j--)
+    {
+        for (int i = 1; i < GRID_HORIZONTAL_SIZE - 1; i++)
+        {
+            if ((grid[i][j] == MOVING) && ((grid[i][j+1] == FULL) || (grid[i][j+1] == BLOCK))) *detection = true;
+        }
+    }
+}
+
+static void CheckCompletion(bool *lineToDelete)
+{
+    int calculator = 0;
+    bool isEmptyRowFound = false;
+
+    for (int j = GRID_VERTICAL_SIZE - 2 && !isEmptyRowFound; j >= 0; j--)
+    {
+        calculator = 0;
+        for (int i = 1; i < GRID_HORIZONTAL_SIZE - 1; i++)
+        {
+            // Count each square of the line
+            if (grid[i][j] == FULL)
+            {
+                calculator++;
+            }
+        }
+
+            // Check if we completed the whole line
+            if (calculator == GRID_HORIZONTAL_SIZE - 2)
+            {
+                *lineToDelete = true;
+                calculator = 0;
+                // points++;
+
+                // Mark the completed line
+                for (int z = 1; z < GRID_HORIZONTAL_SIZE - 1; z++)
+                {
+                    grid[z][j] = FADING;
+                }
+            }
+            else {
+                if (calculator == 0)
+                {
+                    isEmptyRowFound = true;
+                }
+            }
+    }
+}
+
+static int DeleteCompleteLines()
+{
+    int deletedLines = 0;
+
+    // Erase the completed line
+    for (int j = GRID_VERTICAL_SIZE - 2; j >= 0; j--)
+    {
+        while (grid[1][j] == FADING)
+        {
+            for (int i = 1; i < GRID_HORIZONTAL_SIZE - 1; i++)
+            {
+                grid[i][j] = EMPTY;
+            }
+
+            for (int j2 = j-1; j2 >= 0; j2--)
+            {
+                for (int i2 = 1; i2 < GRID_HORIZONTAL_SIZE - 1; i2++)
+                {
+                    if (grid[i2][j2] == FULL)
+                    {
+                        grid[i2][j2+1] = FULL;
+                        grid[i2][j2] = EMPTY;
+                    }
+                    else if (grid[i2][j2] == FADING)
+                    {
+                        grid[i2][j2+1] = FADING;
+                        grid[i2][j2] = EMPTY;
+                    }
+                }
+            }
+
+             deletedLines++;
+        }
+    }
+
+    return deletedLines;
 }
